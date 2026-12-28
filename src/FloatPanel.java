@@ -24,7 +24,7 @@ public class FloatPanel extends Service {
     static FloatPanel instance;
     static Course.Lesson live;
     static int position;
-    static long shown(Course c){return live==c.current()?c.timeline(position):c.total(true);}
+    static long shown(Course c){return c.current().cursor>=0?c.timeline(c.current().cursor):c.total(true);}
     String attempted="",pending="",error="";
     boolean resolving;
     long lastSave;
@@ -39,7 +39,7 @@ public class FloatPanel extends Service {
         else{
             Course.Lesson l=Library.active().current();
             if(l.seen>=l.duration){toast("本讲已看完，请选择下一讲");return;}
-            timed=l;initial=last=l.seen;started=SystemClock.elapsedRealtime();
+            l.cursor=-1;dirty=true;timed=l;initial=last=l.seen;started=SystemClock.elapsedRealtime();
             boundKey=null;canBind=false;
             toast("手动按 1 倍速计时，暂停视频时请同步暂停计时");
         }
@@ -51,15 +51,69 @@ public class FloatPanel extends Service {
         last=timed.seen;
         if(last>=timed.duration)timed=null;
     }
-    public IBinder onBind(Intent i){return null;}
-    public void onCreate(){
-        super.onCreate();Library.init(this);
-        if(!Settings.canDrawOverlays(this)){stopSelf();return;}
+    private final Binder binder=new Binder();
+    public IBinder onBind(Intent i){return binder;}
+    private MediaSessionManager manager;
+    private MediaController selected;
+    private boolean listening;
+    private PlaybackState playback;
+    private MediaMetadata metadata;
+    private Course.Lesson cached;
+    private String cachedKey;
+    private Thread worker;
+    private long delay;
+    private final MediaSessionManager.OnActiveSessionsChangedListener sessions=this::select;
+    private final MediaController.Callback changes=new MediaController.Callback(){
+        public void onPlaybackStateChanged(PlaybackState p){playback=p;refresh();}
+        public void onMetadataChanged(MediaMetadata m){metadata=m;refresh();}
+        public void onSessionDestroyed(){watch();}
+    };
+    void watch(){
+        if(instance!=this)return;
+        ComponentName access=new ComponentName(this,Listener.class);
+        try{
+            if(!listening){
+                manager.addOnActiveSessionsChangedListener(sessions,access,handler);
+                listening=true;
+            }
+            select(manager.getActiveSessions(access));
+        }catch(SecurityException e){select(null);}
+    }
+    void select(List<MediaController> list){
+        if(instance!=this)return;
+        MediaController choice=null;
+        if(list!=null)for(MediaController m:list){
+            String pkg=m.getPackageName();
+            if(!FollowPolicy.supported(pkg) || (Follow.foreground!=null && !pkg.equals(Follow.foreground)))continue;
+            choice=m;
+            PlaybackState p=m.getPlaybackState();
+            if(p!=null && p.getState()==PlaybackState.STATE_PLAYING)break;
+        }
+        if(selected!=null)selected.unregisterCallback(changes);
+        selected=choice;
+        if(selected!=null)selected.registerCallback(changes,handler);
+        playback=selected==null?null:selected.getPlaybackState();
+        metadata=selected==null?null:selected.getMetadata();
+        refresh();
+    }
+    static void libraryChanged(){
+        if(instance!=null){instance.cached=null;instance.refresh();}
+    }
+    void refresh(){
+        if(instance!=this)return;
+        handler.removeCallbacks(loop);handler.post(loop);
+    }
+    private void manualNotification(){
         NotificationManager nm=getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel("study","学习悬浮窗",NotificationManager.IMPORTANCE_LOW));
         PendingIntent home=PendingIntent.getActivity(this,0,new Intent(this,Main.class),PendingIntent.FLAG_IMMUTABLE);
         startForeground(8,new Notification.Builder(this,"study").setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle("学进度 · 悬浮窗已开启").setContentText("点按管理课程或关闭悬浮窗").setContentIntent(home).setOngoing(true).build());
+    }
+    public void onCreate(){
+        super.onCreate();Library.init(this);
+        if(!Settings.canDrawOverlays(this)){stopSelf();return;}
+        manager=getSystemService(MediaSessionManager.class);
         u=new Ui(this);wm=getSystemService(WindowManager.class);
         lp=new WindowManager.LayoutParams(-2,-2,WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE|WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
@@ -74,7 +128,7 @@ public class FloatPanel extends Service {
         head.setPadding(u.dp(6),0,0,0);head.setGravity(Gravity.CENTER);
         root.addView(head,-2,u.dp(17));
         root.setVisibility(View.INVISIBLE);
-        try{wm.addView(root,lp);instance=this;running=true;loop.run();}
+        try{instance=this;running=true;watch();}
         catch(WindowManager.BadTokenException|SecurityException ex){toast("悬浮窗权限不可用");stopSelf();}
     }
     void toast(String s){Toast.makeText(this,s,Toast.LENGTH_SHORT).show();}
@@ -86,24 +140,33 @@ public class FloatPanel extends Service {
     }
     public void onConfigurationChanged(android.content.res.Configuration conf){
         super.onConfigurationChanged(conf);
-        if(running){lp.y=topOffset();wm.updateViewLayout(root,lp);}
+        if(running && root.getParent()!=null){lp.y=topOffset();wm.updateViewLayout(root,lp);}
     }
     void paint(){
         Course c=Library.active();
         boolean visible=c!=null && (live==c.current()||timed!=null);
-        root.setVisibility(visible?View.VISIBLE:View.INVISIBLE);
-        if(!visible)return;
+        if(!visible){
+            if(root.getParent()!=null)wm.removeViewImmediate(root);
+            return;
+        }
+        if(root.getParent()==null){
+            lp.y=topOffset();
+            try{wm.addView(root,lp);}
+            catch(WindowManager.BadTokenException|SecurityException e){state="无悬浮窗权限";return;}
+            root.setVisibility(View.VISIBLE);
+        }
         long value=shown(c);
-        head.setText(c.percent(value));
+        String label=c.percent(value);
+        if(!label.contentEquals(head.getText()))head.setText(label);
         bar.setProgress((int)(value*10000/c.total(false)));
     }
     void bindCurrent(){
-        if(canBind){boundKey=candidate;boundLesson=Library.active().current();toast("已绑定本讲");}
+        if(canBind){boundKey=candidate;boundLesson=Library.active().current();toast("已绑定本讲");refresh();}
     }
     void resolve(String media,String name,String sub,String display,long duration){
         if(resolving || media==null || media.equals(attempted))return;
         attempted=media;error="";resolving=true;
-        new Thread(()->{
+        worker=new Thread(()->{
             Course result=null;
             try{
                 if(media.matches("BV[a-zA-Z0-9]{10}"))result=Course.fetch(media);
@@ -115,13 +178,14 @@ public class FloatPanel extends Service {
             Course found=result;
             handler.post(()->{
                 if(instance!=this)return;
-                resolving=false;
+                worker=null;resolving=false;refresh();
                 if(!media.equals(pending))return;
                 if(found!=null && found.matchMedia(name,sub,display,duration)>=0){
                     Library.select(found);
                 }else error="未找到匹配目录，请分享视频链接";
             });
-        }).start();
+        },"BiliDirectory");
+        worker.start();
     }
     String read(){
         live=null;canBind=false;pending="";
@@ -129,20 +193,10 @@ public class FloatPanel extends Service {
             stepTimer();
             if(timed!=null)return "手动计时 · "+Course.time(last)+" / "+Course.time(timed.duration);
         }
-        if(Build.VERSION.SDK_INT>=27 && !getSystemService(NotificationManager.class).isNotificationListenerAccessGranted(new ComponentName(this,Listener.class)))
+        if(selected==null && Build.VERSION.SDK_INT>=27 && !getSystemService(NotificationManager.class).isNotificationListenerAccessGranted(new ComponentName(this,Listener.class)))
             return "通知使用权未开启，可手动计时";
-        MediaSessionManager manager=getSystemService(MediaSessionManager.class);
-        List<MediaController> sessions=manager.getActiveSessions(new ComponentName(this,Listener.class));
-        MediaController selected=null;
-        for(MediaController m:sessions){
-            String pkg=m.getPackageName();
-            if(!pkg.equals("tv.danmaku.bili")&&!pkg.equals("tv.danmaku.bilibilihd")&&!pkg.equals("com.bilibili.app.in"))continue;
-            selected=m;
-            PlaybackState p=m.getPlaybackState();
-            if(p!=null&&p.getState()==PlaybackState.STATE_PLAYING)break;
-        }
         if(selected==null){boundKey=null;return "未检测到 B 站媒体会话";}
-        MediaMetadata data=selected.getMetadata();PlaybackState p=selected.getPlaybackState();
+        MediaMetadata data=metadata;PlaybackState p=playback;
         if(data==null||p==null||p.getPosition()<0)return "B 站未提供元数据或播放位置";
         String name=data.getString(MediaMetadata.METADATA_KEY_TITLE);
         String subtitle=data.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE);
@@ -161,7 +215,8 @@ public class FloatPanel extends Service {
         pending=media==null?"":media;
         candidate=name+"|"+subtitle+"|"+display+"|"+duration+"|"+media;
         if(!candidate.equals(boundKey)||c==null||boundLesson!=c.current())boundKey=null;
-        int i=boundKey!=null?c.index:-1;
+        boolean reuse=c!=null && cached==c.current() && candidate.equals(cachedKey);
+        int i=boundKey!=null || reuse?c.index:-1;
         if(i<0){
             Course matched=null;
             for(Course other:Library.all){
@@ -178,23 +233,46 @@ public class FloatPanel extends Service {
             return (resolving?"正在获取目录":error.isEmpty()?"请分享视频链接":error)+" · "+name+" · "+Course.time(pos/1000);
         }
         if(c.index!=i){c.index=i;dirty=true;}
-        live=c.current();position=(int)Math.min(live.duration,pos/1000);
-        if(live.advance(position))dirty=true;
+        cachedKey=candidate;cached=live=c.current();position=(int)Math.min(live.duration,pos/1000);
+        if(live.remember(position))dirty=true;
+        if(playing && position<live.duration){
+            long cursor=c.timeline(0)*1000+pos;
+            delay=FollowPolicy.delay(c.total(false),cursor,p.getPlaybackSpeed());
+        }
         return (playing?"播放中  ":"已暂停  ")+Course.time(position)+"  ·  "+p.getPlaybackSpeed()+"×";
     }
     Runnable loop=new Runnable(){public void run(){
-        if(!Settings.canDrawOverlays(FloatPanel.this)){stopSelf();return;}
+        if(instance!=FloatPanel.this)return;
+        delay=0;
         try{state=read();}catch(SecurityException e){state="需开启通知使用权才能自动记录";}
         catch(RuntimeException e){state="媒体会话异常 · "+e.getClass().getSimpleName();}
-        if(dirty&&SystemClock.elapsedRealtime()-lastSave>=5000){Library.save();dirty=false;lastSave=SystemClock.elapsedRealtime();}
-        paint();handler.postDelayed(this,1000);
+        if(timed!=null)delay=1000;
+        if(dirty && (delay==0||SystemClock.elapsedRealtime()-lastSave>=30000)){
+            Library.save();dirty=false;lastSave=SystemClock.elapsedRealtime();
+        }
+        paint();
+        if(delay>0)handler.postDelayed(this,delay);
     }};
-    public int onStartCommand(Intent i,int flags,int id){return START_NOT_STICKY;}
+    public int onStartCommand(Intent i,int flags,int id){
+        manualNotification();
+        if(Follow.connected!=null)stopSelf();
+        return START_NOT_STICKY;
+    }
     public void onDestroy(){
-        handler.removeCallbacks(loop);
+        handler.removeCallbacksAndMessages(null);
+        if(worker!=null)worker.interrupt();
+        if(listening)try{manager.removeOnActiveSessionsChangedListener(sessions);}catch(SecurityException ignored){}
+        if(selected!=null)selected.unregisterCallback(changes);
         if(timed!=null)stepTimer();
+        else if(live!=null && selected!=null && live==Library.active().current()){
+            PlaybackState p=playback;
+            if(p!=null && p.getState()==PlaybackState.STATE_PLAYING && p.getLastPositionUpdateTime()>0 && p.getPosition()>=0){
+                long now=p.getPosition()+(long)(Math.max(0,SystemClock.elapsedRealtime()-p.getLastPositionUpdateTime())*p.getPlaybackSpeed());
+                if(live.remember(now/1000))dirty=true;
+            }
+        }
         if(dirty)Library.save();
-        if(running&&root.isAttachedToWindow())wm.removeView(root);
+        if(root!=null && root.getParent()!=null)wm.removeViewImmediate(root);
         instance=null;live=null;running=false;super.onDestroy();
     }
 }

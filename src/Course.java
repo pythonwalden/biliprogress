@@ -9,7 +9,13 @@ import java.io.*;
 class Course {
     static class Lesson {
         String name,bv,cid;
-        int duration,seen;
+        int duration,seen,cursor=-1;
+        boolean remember(long seconds){
+            int next=(int)Math.max(0,Math.min(duration,seconds));
+            boolean changed=cursor!=next;
+            cursor=next;
+            return advance(next)||changed;
+        }
         Lesson(String name,int duration,String bv,String cid){
             if(duration<=0) throw new IllegalArgumentException("缺少有效时长");
             this.name=name; this.duration=duration; this.bv=bv; this.cid=cid;
@@ -63,7 +69,7 @@ class Course {
     }
     JSONObject save()throws JSONException{
         JSONArray a=new JSONArray();
-        for(Lesson l:list)a.put(new JSONArray().put(l.name).put(l.duration).put(l.bv).put(l.cid).put(l.seen));
+        for(Lesson l:list)a.put(new JSONArray().put(l.name).put(l.duration).put(l.bv).put(l.cid).put(l.seen).put(l.cursor));
         return new JSONObject().put("title",title).put("id",id).put("index",index).put("list",a);
     }
     static Course load(JSONObject o)throws JSONException{
@@ -73,7 +79,7 @@ class Course {
         for(int i=0;i<a.length();i++){
             JSONArray x=a.getJSONArray(i);
             Lesson l=new Lesson(x.getString(0),x.getInt(1),x.getString(2),x.getString(3));
-            l.advance(x.getInt(4));c.list.add(l);
+            l.advance(x.getInt(4));l.cursor=x.optInt(5,-1);c.list.add(l);
         }
         return c;
     }
@@ -195,13 +201,14 @@ class Course {
                 raw.reset();
                 try(InputStream in=gzip?new java.util.zip.GZIPInputStream(raw):raw){
                     byte[] b=new byte[8192];int n;
-                    while((n=in.read(b))!=-1){out.write(b,0,n);if(out.size()>12000000)throw new IOException("目录过大");}
+                    while((n=in.read(b))!=-1){if(Thread.currentThread().isInterrupted())throw new InterruptedIOException();out.write(b,0,n);if(out.size()>12000000)throw new IOException("目录过大");}
                 }
                 return out.toString("UTF-8");
             }
         }finally{h.disconnect();}
     }
     static HttpURLConnection open(String url)throws Exception{
+        if(Thread.currentThread().isInterrupted())throw new InterruptedIOException();
         HttpURLConnection h=(HttpURLConnection)new URL(url).openConnection();
         h.setInstanceFollowRedirects(false);h.setConnectTimeout(8000);h.setReadTimeout(12000);
         h.setRequestProperty("Referer","https://www.bilibili.com/");

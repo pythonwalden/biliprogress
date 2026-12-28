@@ -30,6 +30,25 @@ public class Check {
         check(c.timeline(9999)==5400);
         check(c.timeline(-20)==3600);
         check(c.total(true)==8100);
+        check("tv.danmaku.bili".equals(FollowPolicy.target("tv.danmaku.bili",true,true,true)));
+        check(FollowPolicy.target("tv.danmaku.bilibilihd",true,true,true)!=null);
+        check(FollowPolicy.target("com.miui.home",true,true,true)==null);
+        check(FollowPolicy.target("tv.danmaku.bili",false,true,true)==null);
+        check(FollowPolicy.target("tv.danmaku.bili",true,false,true)==null);
+        check(FollowPolicy.target("tv.danmaku.bili",true,true,false)==null);
+        check(FollowPolicy.delay(5708,536000,1)==1000);
+        check(FollowPolicy.delay(5708,537000,1)==6000);
+        check(FollowPolicy.delay(5708,537000,2)==3000);
+        check(FollowPolicy.delay(5708,537000,0)==0);
+        check(FollowPolicy.transientView("android.view.View"));
+        check(FollowPolicy.transientView("android.widget.FrameLayout"));
+        check(!FollowPolicy.transientView("com.miui.home.launcher.Launcher"));
+        check(c.current().remember(245));
+        check(!c.current().remember(245));
+        check(Course.load(c.save()).current().cursor==245);
+        check(c.total(true)==8100);
+        JSONObject old=c.save();old.getJSONArray("list").getJSONArray(1).remove(5);
+        check(Course.load(old).current().cursor==-1);
         System.out.println(count+" offline assertions passed");
         if(args.length>0){
             Course live=args[0].startsWith("av")?Course.byAid(args[0].substring(2)):Course.fetch(args[0]);

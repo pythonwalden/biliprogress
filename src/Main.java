@@ -13,14 +13,14 @@ public class Main extends Activity {
     Ui u;LinearLayout page;TextView percent,stats,status,action,courseName,access;ProgressBar bar;
     Handler handler=new Handler(Looper.getMainLooper());
     EditText link;
-    boolean busy,auto=true;
+    boolean busy;
     Course rendered;
-    TextView manual,bind;
-    void autoStart(){
-        if(auto && !FloatPanel.running && Settings.canDrawOverlays(this))
-            startForegroundService(new Intent(this,FloatPanel.class));
-    }
-    Runnable tick=new Runnable(){public void run(){update();handler.postDelayed(this,1000);}};
+    TextView manual,bind,follow;
+    Runnable tick=new Runnable(){public void run(){
+        update();
+        if(FloatPanel.running)
+            handler.postDelayed(this,1500);
+    }};
     public void onCreate(Bundle b){
         super.onCreate(b);Library.init(this);u=new Ui(this);
         ScrollView scroll=new ScrollView(this);scroll.setBackgroundColor(Ui.paper);
@@ -29,11 +29,11 @@ public class Main extends Activity {
         page=u.box(Ui.paper,20,false);scroll.addView(page);setContentView(scroll);
         draw();share(getIntent());
     }
-    protected void onNewIntent(Intent i){super.onNewIntent(i);auto=true;share(i);autoStart();}
+    protected void onNewIntent(Intent i){super.onNewIntent(i);share(i);}
     void share(Intent i){
         if(Intent.ACTION_SEND.equals(i.getAction())){link.setText(i.getStringExtra(Intent.EXTRA_TEXT));importLink();}
     }
-    protected void onResume(){super.onResume();autoStart();tick.run();}
+    protected void onResume(){super.onResume();tick.run();handler.postDelayed(this::update,600);}
     protected void onPause(){handler.removeCallbacks(tick);super.onPause();}
     void note(String s){Toast.makeText(this,s,Toast.LENGTH_LONG).show();}
     void add(View v,int top){u.add(page,v,top);}
@@ -58,6 +58,9 @@ public class Main extends Activity {
             bind=u.button("绑定当前视频到本讲",false,v->{if(FloatPanel.instance!=null)FloatPanel.instance.bindCurrent();});
             add(bind,8);
         }
+            follow=u.button("",true,v->settings(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+            add(follow,14);
+            add(u.label("跟随模式只判断窗口所属应用，不读取页面内容。打开 B 站自动监听，切出或锁屏即停止。",13,Ui.muted,false),6);
             TextView toggle=u.button("",true,v->toggle());toggle.setTag("toggle");add(toggle,14);
             status=u.label("",13,Ui.muted,false);add(status,6);
             access=u.button("设置通知使用权",false,v->settings(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
@@ -77,33 +80,40 @@ public class Main extends Activity {
         Course c=Library.active();
         if(c!=rendered){String old=link.getText().toString();draw();link.setText(old);return;}
         if(c!=null){
-            boolean live=FloatPanel.live==c.current();
+            boolean live=FloatPanel.live==c.current(),saved=c.current().cursor>=0;
             long value=FloatPanel.shown(c),total=c.total(false);
             percent.setText(c.percent(value));bar.setProgress((int)(value*10000/total));
-            stats.setText((live?"课程位置  ":"已学  ")+Course.time(value)+"  /  "+Course.time(total)+"\n剩余  "+Course.time(total-value)+(live?"    ·    记录已学  "+Course.time(c.total(true)):""));
-            action.setText("第 "+(c.index+1)+" / "+c.list.size()+" 讲   ·   "+c.current().name+"   ▾\n"+Course.time(live?FloatPanel.position:c.current().seen)+" / "+Course.time(c.current().duration));
+            stats.setText((live?"课程位置  ":saved?"上次位置  ":"已学  ")+Course.time(value)+"  /  "+Course.time(total)+"\n剩余  "+Course.time(total-value)+(saved?"    ·    记录已学  "+Course.time(c.total(true)):""));
+            action.setText("第 "+(c.index+1)+" / "+c.list.size()+" 讲   ·   "+c.current().name+"   ▾\n"+Course.time(saved?c.current().cursor:c.current().seen)+" / "+Course.time(c.current().duration));
             FloatPanel service=FloatPanel.instance;
             manual.setVisibility(service==null?View.GONE:View.VISIBLE);
             manual.setText(service!=null&&service.timed!=null?"暂停手动计时":"手动计时 · 1×");
             bind.setVisibility(service!=null&&service.canBind?View.VISIBLE:View.GONE);
         }
-        ((TextView)page.findViewWithTag("toggle")).setText(FloatPanel.running?"关闭悬浮窗":Settings.canDrawOverlays(this)?"开启悬浮窗":"授权显示在其他应用上层");
+        boolean enabled=Follow.connected!=null;
+        boolean overlay=Settings.canDrawOverlays(this);
+        follow.setText(enabled?"✓ 跟随 B 站已开启 · 管理无障碍服务":"开启跟随 B 站 · 前往无障碍服务");
+        TextView toggle=page.findViewWithTag("toggle");
+        toggle.setVisibility(enabled && overlay?View.GONE:View.VISIBLE);
+        toggle.setText(!overlay?"授权显示在其他应用上层":FloatPanel.running?"关闭手动模式":"手动开启悬浮窗");
         boolean granted=Build.VERSION.SDK_INT>=27
             ?getSystemService(NotificationManager.class).isNotificationListenerAccessGranted(new ComponentName(this,Listener.class))
             :String.valueOf(Settings.Secure.getString(getContentResolver(),"enabled_notification_listeners")).contains(getPackageName()+"/");
         access.setText(granted?"✓  通知使用权已开启 · 管理权限":"开启自动记录 · 前往通知使用权");
         status.setTextColor(granted?Ui.muted:0xff99401c);
         String guide=granted?"已授权。开启悬浮窗后，在 B 站播放本课程即可自动记录。":"自动记录未开启。请在通知使用权列表打开「学进度」并点允许。应用只查询媒体会话。";
+        if(enabled && granted && overlay)guide="已就绪 · 请打开 B 站播放课程。返回桌面后停止监听播放。";
+        if(!overlay)guide="请先授权显示在其他应用上层。";
         status.setText(FloatPanel.running?(granted?FloatPanel.state:FloatPanel.state+" · "+guide):guide);
     }
     void settings(Intent i){try{startActivity(i);}catch(Exception e){note("请前往系统设置手动开启权限");}}
     void toggle(){
         Intent i=new Intent(this,FloatPanel.class);
-        if(FloatPanel.running){auto=false;stopService(i);}
+        if(FloatPanel.running){stopService(i);handler.removeCallbacks(tick);handler.postDelayed(tick,300);}
         else if(!Settings.canDrawOverlays(this))settings(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+getPackageName())));
-        else {auto=true;startForegroundService(i);}
+        else {startForegroundService(i);handler.removeCallbacks(tick);handler.postDelayed(tick,300);}
     }
-    void choose(Course c){Library.select(c);draw();((ScrollView)page.getParent()).scrollTo(0,0);}
+    void choose(Course c){Library.select(c);FloatPanel.libraryChanged();draw();((ScrollView)page.getParent()).scrollTo(0,0);}
     void courses(){
         if(Library.all.isEmpty()){note("请先导入课程");return;}
         String[] a=new String[Library.all.size()];int k=0;
@@ -113,16 +123,16 @@ public class Main extends Activity {
     void lessons(Course c){
         String[] a=new String[c.list.size()];int k=0;
         for(Course.Lesson l:c.list)a[k++]=(l.seen==l.duration?"✓  ":"")+l.name+"\n"+Course.time(l.seen)+" / "+Course.time(l.duration);
-        new AlertDialog.Builder(this).setTitle("选择当前讲次").setItems(a,(d,i)->{c.index=i;Library.save();update();}).show();
+        new AlertDialog.Builder(this).setTitle("选择当前讲次").setItems(a,(d,i)->{c.index=i;Library.save();FloatPanel.libraryChanged();update();}).show();
     }
     void adjust(Course c,int i){
         Course.Lesson l=c.list.get(i);
         EditText e=new EditText(this);e.setText(Course.time(l.seen));e.selectAll();
         new AlertDialog.Builder(this).setTitle("已看至 · 时:分:秒").setMessage("本讲共 "+Course.time(l.duration)).setView(e)
         .setPositiveButton("保存",(d,w)->{
-            try{int n=Course.seconds(e.getText().toString());if(n>l.duration)throw new Exception();l.seen=n;Library.save();update();}
+            try{int n=Course.seconds(e.getText().toString());if(n>l.duration)throw new Exception();l.cursor=-1;l.seen=n;Library.save();update();}
             catch(Exception ex){note("时间格式错误或超出本讲时长");}
-        }).setNeutralButton("本讲看完",(d,w)->{l.seen=l.duration;Library.save();update();})
+        }).setNeutralButton("本讲看完",(d,w)->{l.cursor=-1;l.seen=l.duration;Library.save();update();})
         .setNegativeButton("此前均看完",(d,w)->{for(int j=0;j<i;j++){Course.Lesson p=c.list.get(j);p.seen=p.duration;}Library.save();update();}).show();
     }
     void manual(){
